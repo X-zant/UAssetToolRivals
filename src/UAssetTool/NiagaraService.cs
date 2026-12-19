@@ -621,6 +621,8 @@ public static class NiagaraService
         {
             foreach (var prop in colorStruct.Value)
             {
+                if (prop is LinearColorPropertyData lc)
+                    return new[] { lc.Value.R, lc.Value.G, lc.Value.B, lc.Value.A };
                 if (prop is FloatPropertyData fp)
                 {
                     var n = prop.Name?.Value?.Value;
@@ -641,8 +643,14 @@ public static class NiagaraService
         {
             foreach (var prop in vecStruct.Value)
             {
-                if (prop is FloatPropertyData fp)
-                    vals.Add(fp.Value);
+                // Array entries hold either loose float fields or one packed vector.
+                switch (prop)
+                {
+                    case FloatPropertyData fp: vals.Add(fp.Value); break;
+                    case Vector3fPropertyData v3: vals.AddRange(new[] { v3.Value.X, v3.Value.Y, v3.Value.Z }); break;
+                    case Vector4fPropertyData v4: vals.AddRange(new[] { v4.Value.X, v4.Value.Y, v4.Value.Z, v4.Value.W }); break;
+                    case LinearColorPropertyData lc: vals.AddRange(new[] { lc.Value.R, lc.Value.G, lc.Value.B, lc.Value.A }); break;
+                }
             }
         }
         return vals.ToArray();
@@ -654,6 +662,22 @@ public static class NiagaraService
         int ci = 0;
         foreach (var prop in colorStruct.Value)
         {
+            // Float3/Float4 array entries are a single packed vector, not named R/G/B/A fields.
+            if (prop is Vector3fPropertyData v3)
+            {
+                v3.Value = new FVector3f(Get(rgba, 0, v3.Value.X), Get(rgba, 1, v3.Value.Y), Get(rgba, 2, v3.Value.Z));
+                continue;
+            }
+            if (prop is Vector4fPropertyData v4)
+            {
+                v4.Value = new FVector4f(Get(rgba, 0, v4.Value.X), Get(rgba, 1, v4.Value.Y), Get(rgba, 2, v4.Value.Z), Get(rgba, 3, v4.Value.W));
+                continue;
+            }
+            if (prop is LinearColorPropertyData lc)
+            {
+                lc.Value = new FLinearColor(Get(rgba, 0, lc.Value.R), Get(rgba, 1, lc.Value.G), Get(rgba, 2, lc.Value.B), Get(rgba, 3, lc.Value.A));
+                continue;
+            }
             if (prop is FloatPropertyData fp)
             {
                 var n = prop.Name?.Value?.Value;
@@ -664,4 +688,7 @@ public static class NiagaraService
             }
         }
     }
+
+    private static float Get(float[] values, int index, float fallback)
+        => index < values.Length ? values[index] : fallback;
 }
