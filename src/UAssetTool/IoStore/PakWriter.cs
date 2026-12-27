@@ -29,18 +29,25 @@ public class PakWriter : IDisposable
         0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
 
+    // Uncompressed size of a compression block (from repak/src/data.rs)
+    private const int COMPRESSION_BLOCK_SIZE = 0x10000;
+
     private readonly string _mountPoint;
     private readonly ulong _pathHashSeed;
     private readonly byte[] _aesKey;
+    private readonly bool _compress;
     private readonly List<PakEntry> _entries = new();
     private readonly MemoryStream _dataStream = new();
     private bool _disposed;
 
-    public PakWriter(string mountPoint = "../../../", ulong pathHashSeed = 0, string? aesKeyHex = null)
+    public PakWriter(string mountPoint = "../../../", ulong pathHashSeed = 0, string? aesKeyHex = null, bool compress = false)
     {
         _mountPoint = mountPoint;
         _pathHashSeed = pathHashSeed;
         _aesKey = ParseAesKey(aesKeyHex ?? DEFAULT_AES_KEY_HEX);
+        _compress = compress && OodleCompression.IsAvailable;
+        if (compress && !_compress)
+            Console.Error.WriteLine("[PakWriter] Oodle not available, falling back to uncompressed");
     }
 
     /// <summary>
@@ -70,11 +77,12 @@ public class PakWriter : IDisposable
     /// </summary>
     public void AddEntry(string path, byte[] data)
     {
-        // Compute SHA1 hash of ORIGINAL data (before any modification)
-        byte[] dataHash = SHA1.HashData(data);
+        // Compressed blocks are already padded, uncompressed data is padded to 16 bytes for encryption
+        byte[][]? blocks = _compress ? CompressBlocks(data) : null;
+        byte[] paddedData = blocks != null ? blocks.SelectMany(b => b).ToArray() : PadToAlignment(data, 16);
 
-        // Pad data to 16-byte alignment for encryption
-        byte[] paddedData = PadToAlignment(data, 16);
+        // SHA1 of the data before encryption: the padded blocks, or the original data when uncompressed
+        byte[] dataHash = SHA1.HashData(blocks != null ? paddedData : data);
 
         // Normalize path: convert backslashes to forward slashes, strip any leading "/".
         // Real game PAKs (and repak-trumank output) store paths WITHOUT a leading slash
@@ -124,25 +132,36 @@ public class PakWriter : IDisposable
             Offset = (ulong)entryOffset,
             UncompressedSize = (ulong)data.Length,
             CompressedSize = (ulong)partiallyEncrypted.Length,
-            CompressionSlot = null, // No compression
+            CompressionSlot = blocks != null ? 0 : null, // Oodle is the only method in the footer
+            BlockSizes = blocks?.Select(b => (uint)b.Length).ToArray() ?? Array.Empty<uint>(),
             IsEncrypted = true,
             Hash = dataHash
         };
 
         // Write entry record (FPakEntry) before data - from repak/src/entry.rs Entry::write()
         // For V11 UNCOMPRESSED: offset(8) + compressed(8) + uncompressed(8) + compression(4) + hash(20) + flags(1) + blocksize(4) = 53 bytes
-        // Note: blocks count is NOT written when compression is None (no blocks)
+        // Compressed entries add blocks count(4) + start(8) and end(8) of each block
         using var entryMs = new MemoryStream();
         using var entryWriter = new BinaryWriter(entryMs);
 
         entryWriter.Write(0UL); // Offset - 0 for EntryLocation::Data (entry.rs line 162-165)
         entryWriter.Write(entry.CompressedSize); // Compressed size (padded for encryption)
         entryWriter.Write(entry.UncompressedSize); // Uncompressed size (original)
-        entryWriter.Write(0u); // Compression method (0 = None) - u32 for V11 (entry.rs line 169-172)
-        entryWriter.Write(dataHash); // SHA1 hash of ORIGINAL data (entry.rs line 177-181)
-        // NO blocks count for uncompressed data - blocks only written if Some (entry.rs line 183-188)
+        entryWriter.Write(blocks != null ? 1u : 0u); // Compression method (slot + 1, 0 = None) - u32 for V11 (entry.rs line 169-172)
+        entryWriter.Write(dataHash); // (entry.rs line 177-181)
+        if (blocks != null) // (entry.rs line 183-188)
+        {
+            entryWriter.Write((uint)blocks.Length);
+            long blockStart = 53 + 4 + 16L * blocks.Length; // Relative to the start of this record
+            foreach (var block in blocks)
+            {
+                entryWriter.Write(blockStart);
+                blockStart += block.Length;
+                entryWriter.Write(blockStart);
+            }
+        }
         entryWriter.Write((byte)(entry.IsEncrypted ? 1 : 0)); // Flags (1 = encrypted) (entry.rs line 189)
-        entryWriter.Write(0u); // Compression block size (0 for uncompressed) (entry.rs line 190)
+        entryWriter.Write(blocks != null ? (uint)COMPRESSION_BLOCK_SIZE : 0u); // Compression block size (entry.rs line 190)
 
         byte[] entryRecord = entryMs.ToArray();
         _dataStream.Write(entryRecord);
@@ -154,6 +173,24 @@ public class PakWriter : IDisposable
         entry.Offset = (ulong)entryOffset;
 
         _entries.Add(entry);
+    }
+
+    /// <summary>
+    /// Compress data into Oodle blocks, each padded to 16 bytes for encryption (from repak's
+    /// build_partial_entry). Null when that does not make the entry smaller.
+    /// </summary>
+    private static byte[][]? CompressBlocks(byte[] data)
+    {
+        var blocks = new byte[(data.Length + COMPRESSION_BLOCK_SIZE - 1) / COMPRESSION_BLOCK_SIZE][];
+        System.Threading.Tasks.Parallel.For(0, blocks.Length, i =>
+        {
+            int start = i * COMPRESSION_BLOCK_SIZE;
+            byte[] chunk = data[start..Math.Min(start + COMPRESSION_BLOCK_SIZE, data.Length)];
+            byte[] compressed = OodleCompression.Compress(chunk, OodleCompressor.Mermaid)
+                ?? throw new InvalidDataException("Oodle compression failed");
+            blocks[i] = PadToAlignment(compressed, 16);
+        });
+        return blocks.Sum(b => (long)b.Length) < PadLength(data.Length, 16) ? blocks : null;
     }
 
     /// <summary>
@@ -312,7 +349,7 @@ public class PakWriter : IDisposable
         writer.Write(MAGIC_BLOCK);
 
         // 7. Write footer (pak.rs line 714)
-        WriteFooter(writer, indexOffset, (ulong)encryptedIndex.Length, indexHash);
+        WriteFooter(writer, indexOffset, (ulong)encryptedIndex.Length, indexHash, _entries.Any(e => e.CompressionSlot.HasValue));
 
         Console.Error.WriteLine($"[PakWriter] Created PAK: {outputPath}");
         Console.Error.WriteLine($"[PakWriter]   Entries: {_entries.Count}");
@@ -440,8 +477,8 @@ public class PakWriter : IDisposable
     {
         using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
 
-        uint compressionBlockSize = 0;
-        uint compressionBlocksCount = 0;
+        uint compressionBlockSize = entry.CompressionSlot.HasValue ? (uint)COMPRESSION_BLOCK_SIZE >> 11 : 0;
+        uint compressionBlocksCount = (uint)entry.BlockSizes.Length;
         bool isSizeSafe = entry.CompressedSize <= uint.MaxValue;
         bool isUncompressedSizeSafe = entry.UncompressedSize <= uint.MaxValue;
         bool isOffsetSafe = entry.Offset <= uint.MaxValue;
@@ -469,14 +506,23 @@ public class PakWriter : IDisposable
         else
             writer.Write(entry.UncompressedSize);
 
-        // No compression blocks since we're not compressing (entry.rs line 313-328)
+        // Compressed size and block sizes, only for compressed entries (entry.rs line 313-328)
+        if (entry.CompressionSlot.HasValue)
+        {
+            if (isSizeSafe)
+                writer.Write((uint)entry.CompressedSize);
+            else
+                writer.Write(entry.CompressedSize);
+            foreach (uint size in entry.BlockSizes)
+                writer.Write(size);
+        }
     }
 
     /// <summary>
     /// Write footer (from footer.rs Footer::write lines 86-117)
     /// Footer is 221 bytes for V11
     /// </summary>
-    private static void WriteFooter(BinaryWriter writer, long indexOffset, ulong indexSize, byte[] indexHash)
+    private static void WriteFooter(BinaryWriter writer, long indexOffset, ulong indexSize, byte[] indexHash, bool usesOodle)
     {
         // Encryption key GUID (16 bytes) - all zeros for obfuscation (footer.rs line 87-89)
         writer.Write(new byte[16]);
@@ -500,10 +546,10 @@ public class PakWriter : IDisposable
         writer.Write(indexHash);
 
         // Compression methods (5 * 32 = 160 bytes for V8B+) (footer.rs line 101-115)
-        for (int i = 0; i < 5; i++)
-        {
-            writer.Write(new byte[32]);
-        }
+        byte[] methods = new byte[5 * 32];
+        if (usesOodle)
+            Encoding.ASCII.GetBytes("Oodle", methods);
+        writer.Write(methods);
     }
 
     /// <summary>
@@ -633,6 +679,7 @@ public class PakWriter : IDisposable
         public ulong CompressedSize { get; set; }
         public ulong UncompressedSize { get; set; }
         public int? CompressionSlot { get; set; }
+        public uint[] BlockSizes { get; set; } = Array.Empty<uint>();
         public bool IsEncrypted { get; set; }
         public byte[] Hash { get; set; } = Array.Empty<byte>();
     }

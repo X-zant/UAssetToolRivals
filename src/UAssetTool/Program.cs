@@ -317,6 +317,8 @@ public partial class Program
             Console.Error.WriteLine("                          with paths relative to this directory.");
             Console.Error.WriteLine("  --mount-point <path>  - Mount point (default: ../../../)");
             Console.Error.WriteLine("  --aes-key <hex>       - AES key in hex format");
+            Console.Error.WriteLine("  --compress            - Enable Oodle compression");
+            Console.Error.WriteLine("  --no-compress         - No compression (default)");
             Console.Error.WriteLine();
             Console.Error.WriteLine("Examples:");
             Console.Error.WriteLine("  create_pak mod.pak \"B:\\Mods\\MyMod_P\"");
@@ -329,6 +331,7 @@ public partial class Program
         string mountPoint = "../../../";
         string? aesKey = null;
         string? explicitRoot = null;
+        bool compress = false;
         var files = new List<(string relativePath, string absolutePath)>();
 
         for (int i = 2; i < args.Length; i++)
@@ -336,6 +339,10 @@ public partial class Program
             if (args[i] == "--mount-point" && i + 1 < args.Length)
             {
                 mountPoint = args[++i];
+            }
+            else if (args[i] is "--compress" or "--no-compress")
+            {
+                compress = args[i] == "--compress";
             }
             else if (args[i] == "--aes-key" && i + 1 < args.Length)
             {
@@ -383,7 +390,7 @@ public partial class Program
 
         try
         {
-            using var pakWriter = new IoStore.PakWriter(mountPoint, 0, aesKey);
+            using var pakWriter = new IoStore.PakWriter(mountPoint, 0, aesKey, compress);
 
             foreach (var (relPath, absPath) in files)
             {
@@ -767,8 +774,7 @@ public partial class Program
                             continue;
 
                         byte[] data = pakReader.Get(file);
-                        string relativePath = file.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
-                        string outPath = Path.Combine(tempDir, relativePath);
+                        string outPath = VfsPath.ResolveExtractPath(tempDir, pakReader.MountPoint, file);
                         string? dir = Path.GetDirectoryName(outPath);
                         if (!string.IsNullOrEmpty(dir))
                             Directory.CreateDirectory(dir);
@@ -2858,7 +2864,7 @@ public partial class Program
                 "list_pak" => ListPakJson(request.FilePath, request.AesKey, request.FilterPatterns),
                 "extract_pak_file" => ExtractPakFile(request.FilePath, request.InternalPath, request.OutputPath, request.AesKey),
                 "extract_pak_all" => ExtractPakAll(request.FilePath, request.OutputPath, request.AesKey),
-                "create_pak" => CreatePakJson(request.OutputPath, request.FilePaths, request.MountPoint, request.PathHashSeed, request.AesKey, request.BasePath),
+                "create_pak" => CreatePakJson(request.OutputPath, request.FilePaths, request.MountPoint, request.PathHashSeed, request.AesKey, request.BasePath, request.Compress),
                 "create_companion_pak" => CreateCompanionPakJson(request.OutputPath, request.FilePaths, request.MountPoint, request.PathHashSeed, request.AesKey),
                 
                 // IoStore operations
@@ -6015,16 +6021,7 @@ public partial class Program
                 {
                     byte[] data = pakReader.Get(file);
                     
-                    // Determine output path
-                    string relativePath = file;
-                    if (relativePath.StartsWith("../"))
-                    {
-                        while (relativePath.StartsWith("../"))
-                            relativePath = relativePath.Substring(3);
-                    }
-                    relativePath = relativePath.TrimStart('/', '\\');
-                    
-                    string outputPath = Path.Combine(outputDir, relativePath);
+                    string outputPath = VfsPath.ResolveExtractPath(outputDir, pakReader.MountPoint, file);
                     string? outputDirPath = Path.GetDirectoryName(outputPath);
                     if (!string.IsNullOrEmpty(outputDirPath))
                         Directory.CreateDirectory(outputDirPath);
@@ -6165,14 +6162,15 @@ public partial class Program
             
             int extracted = 0;
             int failed = 0;
+            string? firstError = null;
             var extractedFiles = new List<string>();
-            
+
             foreach (var file in pakReader.Files)
             {
                 try
                 {
                     byte[] data = pakReader.Get(file);
-                    string outPath = Path.Combine(outputDir, file.Replace('/', Path.DirectorySeparatorChar));
+                    string outPath = VfsPath.ResolveExtractPath(outputDir, pakReader.MountPoint, file);
                     
                     string? dir = Path.GetDirectoryName(outPath);
                     if (!string.IsNullOrEmpty(dir))
@@ -6182,16 +6180,18 @@ public partial class Program
                     extractedFiles.Add(file);
                     extracted++;
                 }
-                catch
+                catch (Exception ex)
                 {
                     failed++;
+                    firstError ??= $"{file}: {ex.Message}";
                 }
             }
-            
+
             return new UAssetResponse
             {
-                Success = true,
-                Message = $"Extracted {extracted} files, {failed} failed",
+                // Callers merge, repack or convert the result, so a partial extraction must not pass for a full one.
+                Success = failed == 0,
+                Message = $"Extracted {extracted} files, {failed} failed" + (firstError != null ? $" ({firstError})" : ""),
                 Data = new Dictionary<string, object?>
                 {
                     ["extracted_count"] = extracted,
@@ -6215,7 +6215,7 @@ public partial class Program
     ///     (uses <paramref name="basePath"/> if provided, else looks for a "Marvel/Content/" anchor,
     ///     else falls back to the bare filename).
     /// </summary>
-    private static UAssetResponse CreatePakJson(string? outputPath, List<string>? filePaths, string? mountPoint, ulong pathHashSeed, string? aesKey, string? basePath = null)
+    private static UAssetResponse CreatePakJson(string? outputPath, List<string>? filePaths, string? mountPoint, ulong pathHashSeed, string? aesKey, string? basePath = null, bool compress = true)
     {
         if (string.IsNullOrEmpty(outputPath))
             return new UAssetResponse { Success = false, Message = "Output path is required" };
@@ -6288,7 +6288,7 @@ public partial class Program
             if (resolved.Count == 0)
                 return new UAssetResponse { Success = false, Message = "No files were resolved from the provided paths" };
 
-            using var pakWriter = new IoStore.PakWriter(mountPoint, pathHashSeed, aesKey);
+            using var pakWriter = new IoStore.PakWriter(mountPoint, pathHashSeed, aesKey, compress);
             foreach (var (relPath, absPath) in resolved)
             {
                 byte[] data = File.ReadAllBytes(absPath);
@@ -7204,14 +7204,7 @@ public partial class Program
                             continue;
 
                         byte[] data = pakReader.Get(file);
-                        // CRITICAL: TrimStart('/') — PakReader keys begin with '/', and Path.Combine
-                        // treats a rooted second arg as absolute and DROPS tempExtractDir.
-                        // Without this trim, files write to the drive root (or fail), and the
-                        // later Directory.GetFiles in tempExtractDir finds nothing — leading to
-                        // a silent "Failed to create mod IoStore" further down. This matches
-                        // CliCreateModIoStore's behavior at line ~610.
-                        string relativePath = file.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
-                        string destPath = Path.Combine(tempExtractDir, relativePath);
+                        string destPath = VfsPath.ResolveExtractPath(tempExtractDir, pakReader.MountPoint, file);
                         Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
                         File.WriteAllBytes(destPath, data);
                         extracted++;
