@@ -1,10 +1,11 @@
 #nullable enable
 using System;
+using System.IO;
 
 namespace UAssetTool;
 
 /// <summary>
-/// Helpers for the container paths held in an IoStore directory index.
+/// Helpers for the container paths held in a pak or an IoStore directory index.
 /// </summary>
 public static class VfsPath
 {
@@ -35,5 +36,27 @@ public static class VfsPath
         }
 
         return p[cut..].TrimStart('/');
+    }
+
+    /// <summary>
+    /// Where an extracted pak entry is written: its full game path (mount point and entry
+    /// joined) under <paramref name="outputDir"/>.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The entry resolves outside the output folder.</exception>
+    public static string ResolveExtractPath(string outputDir, string mountPoint, string entryPath)
+    {
+        // Entries may start with '/', which Path.Combine would take as an absolute path.
+        string path = $"{mountPoint}/{entryPath}".Replace('\\', '/').TrimStart('/');
+
+        // The leading "../../../" is the game root. Only one is dropped: any other ".." is a real one.
+        const string gameRoot = "../../../";
+        if (path.StartsWith(gameRoot, StringComparison.Ordinal))
+            path = path[gameRoot.Length..].TrimStart('/');
+
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(outputDir)) + Path.DirectorySeparatorChar;
+        string full = Path.GetFullPath(Path.Combine(root, path));
+        if (!full.StartsWith(root, StringComparison.Ordinal))
+            throw new InvalidDataException($"Entry is outside the output folder: {mountPoint}{entryPath}");
+        return full;
     }
 }
